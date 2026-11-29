@@ -68,7 +68,9 @@ h3 { font-size: 1.06rem; }
       </div>
       <button class="secondary cancel" id="cancel" type="button" hidden>수정 취소</button>
     </form>
-    <p class="note">등록한 목록은 현재 브라우저에 저장됩니다. 다른 기기나 브라우저에서는 별도로 등록해 주세요.</p>
+    <p class="note">공용 목록은 모든 기기에서 볼 수 있습니다. 변경할 때는 mathjung37 계정으로 GitHub에서 Create issue를 눌러 저장하세요.</p>
+    <button class="secondary" id="import" type="button" hidden></button>
+    <button class="secondary" id="refresh" type="button">목록 새로고침</button>
     <p class="status" id="status" role="status" aria-live="polite"></p>
   </section>
   <section aria-labelledby="list-title">
@@ -113,26 +115,82 @@ function report(message, error = false) {
   status.classList.toggle("error", error);
 }
 
-function load() {
+function readLegacy() {
   const saved = JSON.parse(localStorage.getItem(storageKey) || "[]");
   if (!Array.isArray(saved)) throw new Error("Invalid saved list");
-  apps = saved.flatMap((app) => {
+  return saved.flatMap((app) => {
     if (typeof app?.name !== "string" || typeof app?.url !== "string") return [];
     try { return [{ name: app.name, url: normalizeAddress(app.url) }]; }
     catch { return []; }
   });
 }
 
-function persist(next) {
+const repo = "mathjung37/2026_02_math";
+const marker = "[수학 웹앱 목록]";
+const importButton = document.querySelector("#import");
+let legacy = [];
+try { legacy = readLegacy(); } catch { /* Storage may be disabled. */ }
+let missing = [];
+let generation = 0;
+
+function clean(entry) {
+  if (typeof entry.name !== "string" || !entry.name.trim()) throw Error();
+  return {name:entry.name.trim(), url:normalizeAddress(entry.url)};
+}
+
+function applyChange(items, issue) {
+  if (issue.pull_request || issue.user.login !== "mathjung37" || !issue.title.startsWith(marker)) return;
   try {
-    localStorage.setItem(storageKey, JSON.stringify(next));
-    apps = next;
-    return true;
+    const change = JSON.parse(issue.body);
+    if (change.version !== 1) return;
+    if (change.action === "delete") items.delete(normalizeAddress(change.url));
+    if (change.action === "edit") {
+      const entry = clean(change.entry);
+      const old = normalizeAddress(change.url);
+      if (!items.has(old) || (old !== entry.url && items.has(entry.url))) return;
+      items.delete(old);
+      items.set(entry.url, entry);
+    }
+    if (change.action === "add") {
+      for (const entry of change.entries.map(clean)) {
+        if (!items.has(entry.url)) items.set(entry.url, entry);
+      }
+    }
+  } catch { /* Ignore invalid issue data. */ }
+}
+
+async function refresh() {
+  const request = ++generation;
+  const items = new Map();
+  try {
+    for (let page = 1; ; page++) {
+      const params = new URLSearchParams({state:"all",creator:"mathjung37",sort:"created",direction:"asc",per_page:"100",page:String(page)});
+      const result = await fetch("https://api.github.com/repos/" + repo + "/issues?" + params, {cache:"no-store"});
+      if (!result.ok) throw Error();
+      const issues = await result.json();
+      if (request !== generation) return;
+      for (const issue of issues) applyChange(items, issue);
+      if (issues.length < 100) break;
+    }
+    apps = Array.from(items.values()).reverse();
+    missing = legacy.filter(entry => !items.has(entry.url));
+    importButton.hidden = !missing.length;
+    importButton.textContent = "기존 웹앱 " + missing.length + "개 공용 목록에 올리기";
+    render();
+    if (status.textContent.startsWith("공용 목록을 불러오지")) report("");
   } catch {
-    report("브라우저에 저장할 수 없습니다. 브라우저의 사이트 데이터 저장 설정을 확인해 주세요.", true);
-    return false;
+    if (request === generation) report("공용 목록을 불러오지 못했습니다. 잠시 후 새로고침해 주세요.", true);
   }
 }
+
+function publish(change, title) {
+  const params = new URLSearchParams({title:marker + " " + title,body:JSON.stringify({version:1,...change},null,2)});
+  window.open("https://github.com/" + repo + "/issues/new?" + params, "_blank", "noopener,noreferrer");
+  report("GitHub에서 Create issue를 누른 뒤 목록 새로고침을 눌러 주세요.");
+}
+importButton.addEventListener("click", () => publish({action:"add",entries:missing}, "기존 목록 가져오기"));
+document.querySelector("#refresh").addEventListener("click", refresh);
+window.addEventListener("focus", refresh);
 
 function resetForm() {
   editing = null;
@@ -192,11 +250,11 @@ function render() {
     });
     const remove = createButton("삭제", app.name, () => {
       if (!window.confirm("‘" + app.name + "’ 링크를 목록에서 삭제할까요?")) return;
-      if (!persist(apps.filter((entry) => entry !== app))) return;
+      publish({action:"delete",url:app.url}, app.name + " 삭제");
       if (editing === app) resetForm();
       render();
       search.focus();
-      report("웹앱 링크를 삭제했습니다.");
+
     });
     actions.append(open, edit, remove);
     item.append(details, actions);
@@ -219,20 +277,17 @@ form.addEventListener("submit", (event) => {
     urlInput.focus();
     return;
   }
-  if (apps.some((app) => app !== editing && app.url === url)) {
+  if (apps.some((app) => app.url !== editing?.url && app.url === url)) {
     report("이미 등록된 웹앱 주소입니다.", true);
     urlInput.focus();
     return;
   }
   const entry = { name, url };
-  const next = editing ? apps.map((app) => app === editing ? entry : app) : [entry, ...apps];
-  if (!persist(next)) return;
-  const message = editing ? "웹앱 정보를 수정했습니다." : "웹앱을 등록했습니다.";
+  if (editing) publish({action:"edit",url:editing.url,entry}, name + " 수정");
+  else publish({action:"add",entries:[entry]}, name + " 등록");
   resetForm();
   search.value = "";
   render();
-  nameInput.focus();
-  report(message);
 });
 
 cancelButton.addEventListener("click", () => {
@@ -241,20 +296,7 @@ cancelButton.addEventListener("click", () => {
   nameInput.focus();
 });
 search.addEventListener("input", render);
-window.addEventListener("storage", (event) => {
-  if (event.key !== storageKey && event.key !== null) return;
-  try { load(); }
-  catch { report("저장된 목록을 불러올 수 없습니다.", true); return; }
-  if (editing) {
-    resetForm();
-    report("다른 탭에서 목록이 변경되었습니다. 수정할 웹앱을 다시 선택해 주세요.");
-  }
-  render();
-});
-
-try { load(); }
-catch { report("저장된 목록을 불러올 수 없습니다.", true); }
-render();
+refresh();
 </script>
 </body>
 </html>
